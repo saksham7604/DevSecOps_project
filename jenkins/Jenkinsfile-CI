@@ -1,0 +1,158 @@
+pipeline {
+
+    agent any
+
+    environment {
+        DOCKER_USER = "kana619373"
+        FRONTEND_IMAGE = "${DOCKER_USER}/frontend"
+        BACKEND_IMAGE  = "${DOCKER_USER}/backend"
+    }
+
+    stages {
+
+        stage('Git Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('SonarQube Scan') {
+            steps {
+                withSonarQubeEnv('sonarqube') {
+                    sh '''
+                        sonar-scanner \
+                        -Dsonar.projectKey=ecommerce-app \
+                        -Dsonar.projectName=ecommerce-app \
+                        -Dsonar.sources=.
+                    '''
+                }
+            }
+        }
+
+        stage('OWASP Dependency Check') {
+            steps {
+                dependencyCheck additionalArguments: '''
+                    --scan .
+                    --format HTML
+                    --out dependency-check-report
+                ''',
+                odcInstallation: 'OWASP-DC'
+            }
+        }
+
+        stage('Publish OWASP Report') {
+            steps {
+                dependencyCheckPublisher pattern: '**/dependency-check-report/dependency-check-report.xml'
+            }
+        }
+
+        stage('Trivy Filesystem Scan') {
+            steps {
+                sh '''
+                    trivy fs . \
+                    --severity HIGH,CRITICAL \
+                    --exit-code 0
+                '''
+            }
+        }
+
+        stage('Build Frontend Image') {
+            steps {
+                sh '''
+                    docker build \
+                    -t ${FRONTEND_IMAGE}:${BUILD_NUMBER} \
+                    ./frontend
+                '''
+            }
+        }
+
+        stage('Build Backend Image') {
+            steps {
+                sh '''
+                    docker build \
+                    -t ${BACKEND_IMAGE}:${BUILD_NUMBER} \
+                    ./backend
+                '''
+            }
+        }
+
+        stage('Trivy Frontend Image Scan') {
+            steps {
+                sh '''
+                    trivy image \
+                    --severity HIGH,CRITICAL \
+                    --exit-code 0 \
+                    ${FRONTEND_IMAGE}:${BUILD_NUMBER}
+                '''
+            }
+        }
+
+        stage('Trivy Backend Image Scan') {
+            steps {
+                sh '''
+                    trivy image \
+                    --severity HIGH,CRITICAL \
+                    --exit-code 0 \
+                    ${BACKEND_IMAGE}:${BUILD_NUMBER}
+                '''
+            }
+        }
+
+        stage('DockerHub Login') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub-creds',
+                        usernameVariable: 'DOCKER_USERNAME',
+                        passwordVariable: 'DOCKER_PASSWORD'
+                    )
+                ]) {
+
+                    sh '''
+                        echo "$DOCKER_PASSWORD" | \
+                        docker login -u "$DOCKER_USERNAME" --password-stdin
+                    '''
+                }
+            }
+        }
+
+        stage('Push Frontend Image') {
+            steps {
+                sh '''
+                    docker push ${FRONTEND_IMAGE}:${BUILD_NUMBER}
+                '''
+            }
+        }
+
+        stage('Push Backend Image') {
+            steps {
+                sh '''
+                    docker push ${BACKEND_IMAGE}:${BUILD_NUMBER}
+                '''
+            }
+        }
+    }
+
+    post {
+
+        success {
+            echo "CI Pipeline Successful"
+
+            build job: 'CD-PIPELINE',
+            parameters: [
+                string(
+                    name: 'IMAGE_TAG',
+                    value: "${BUILD_NUMBER}"
+                )
+            ]
+        }
+
+        failure {
+            echo "CI Pipeline Failed"
+        }
+
+        always {
+            cleanWs()
+        }
+    }
+}

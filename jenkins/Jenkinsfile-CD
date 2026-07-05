@@ -1,0 +1,141 @@
+pipeline {
+
+```
+agent any
+
+environment {
+    DOCKER_USER = "dockerhub-username"
+    GIT_BRANCH  = "main"
+
+    AWS_REGION  = "ap-south-1"
+    EKS_CLUSTER = "devsecops-eks"
+}
+
+stages {
+
+
+    
+
+    stage('Git Checkout') {
+        steps {
+            checkout scm
+        }
+    }
+
+    stage('Configure AWS Credentials') {
+        steps {
+
+            withCredentials([
+                [$class: 'AmazonWebServicesCredentialsBinding',
+                 credentialsId: 'aws-creds']
+            ]) {
+
+                sh '''
+                    aws sts get-caller-identity
+                    aws configure list
+                '''
+            }
+        }
+    }
+
+    stage('Validate EKS Cluster Access') {
+        steps {
+             //Fetches:---AWS_ACCESS_KEY_ID  and   AWS_SECRET_ACCESS_KEY
+
+
+            withCredentials([
+                [$class: 'AmazonWebServicesCredentialsBinding',
+                 credentialsId: 'aws-creds']
+            ]) {
+
+                sh '''
+                    aws eks update-kubeconfig \
+                    --region ${AWS_REGION} \
+                    --name ${EKS_CLUSTER}
+
+                    kubectl get nodes
+                '''
+            }
+        }
+    }
+
+    stage('Update Kubernetes Manifest') {
+        steps {
+
+            sh '''
+                sed -i "s|image:.*|image: ${DOCKER_USER}/backend:${BUILD_NUMBER}|g" k8s/backend-deployment.yaml
+
+                sed -i "s|image:.*|image: ${DOCKER_USER}/frontend:${BUILD_NUMBER}|g" k8s/frontend-deployment.yaml
+            '''
+        }
+    }
+
+    stage('Verify Manifest') {
+        steps {
+
+            sh '''
+                cat k8s/backend-deployment.yaml
+                cat k8s/frontend-deployment.yaml
+            '''
+        }
+    }
+
+    stage('Trivy Kubernetes Configuration Scan') {
+        steps {
+
+            sh '''
+                trivy config k8s/ \
+                --severity HIGH,CRITICAL \
+                --exit-code 0
+            '''
+        }
+    }
+
+    stage('Git Commit') {
+        steps {
+
+            sh '''
+                
+
+                git add k8s/
+
+                git commit -m "Update image tag ${BUILD_NUMBER}" 
+            '''
+
+    }
+
+    stage('Push To GitHub') {
+        steps {
+
+            withCredentials([
+                usernamePassword(
+                    credentialsId: 'github-creds',
+                    usernameVariable: 'GIT_USER',
+                    passwordVariable: 'GIT_TOKEN'
+                )
+            ]) {
+
+                sh '''
+                    git push origin ${GIT_BRANCH}
+                '''
+            }
+        }
+    }
+}
+
+post {
+
+    success {
+        echo "Manifest Updated Successfully"
+        echo "ArgoCD Will Sync Change To AWS EKS"
+    }
+
+    failure {
+        echo "Pipeline Failed"
+    }
+
+   
+}
+```
+
+}
